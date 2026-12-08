@@ -1,187 +1,197 @@
 
 #include <Wire.h>
 
-// Sensor pins
-const int irPin = 3;
-const int trigPin = 4;
-const int echoPin = 5;
+// Car traffic light pins
+const int carRed = 13;
+const int carYellow = 12;
+const int carGreen = 11;
 
-// Pedestrian traffic lights
-const int pedRed = 10;
-const int pedGreen = 9;
-
-// I2C address
+// I2C address of Arduino 2
 const byte slaveAddress = 8;
 
-// Safety distance
-const float safeDistance = 50.0;
+// Timing
+const unsigned long greenTime = 10000;
+const unsigned long yellowTime = 3000;
+const unsigned long redTime = 5000;
+const unsigned long safetyTime = 2000;
+const unsigned long crossingTime = 5000;
 
-// System variables
-volatile bool pedestrianRequested = false;
-volatile bool crossingClear = false;
+// Traffic light states
+const byte CAR_GREEN_WAIT = 0;
+const byte CAR_YELLOW_PHASE = 1;
+const byte CAR_RED_PHASE = 2;
+const byte WAIT_CLEAR = 3;
+const byte PEDESTRIAN_CROSSING = 4;
+const byte SAFETY_AFTER = 5;
 
-volatile byte receivedCommand = 0;
-volatile bool commandUpdated = false;
+byte currentState = SAFETY_AFTER;
 
-bool crossingPermission = false;
+unsigned long previousMillis = 0;
+unsigned long lastCommunication = 0;
 
-float distance = 0;
+bool pedestrianRequested = false;
+bool crossingClear = false;
 
-unsigned long lastMeasurement = 0;
-unsigned long lastCommand = 0;
-
-// Detect pedestrian using IR sensor
-void detectIR() {
-  pedestrianRequested = true;
+// Change state
+void changeState(byte newState) {
+  currentState = newState;
+  previousMillis = millis();
 }
 
-// Measure ultrasonic distance
-float measureDistance() {
+// Control car traffic lights
+void updateLights() {
 
-  digitalWrite(trigPin, LOW);
-  delayMicroseconds(2);
+  digitalWrite(carRed,
+    currentState != CAR_GREEN_WAIT &&
+    currentState != CAR_YELLOW_PHASE);
 
-  digitalWrite(trigPin, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(trigPin, LOW);
+  digitalWrite(carYellow,
+    currentState == CAR_YELLOW_PHASE);
 
-  unsigned long duration =
-    pulseIn(echoPin, HIGH, 30000);
-
-  // No echo received
-  if (duration == 0) {
-    return -1;
-  }
-
-  return duration * 0.0343 / 2;
-}
-
-// Send sensor information to Arduino 1
-void sendSensorData() {
-
-  byte data = 0;
-
-  if (pedestrianRequested) {
-    data |= 0x01;
-  }
-
-  if (crossingClear) {
-    data |= 0x02;
-  }
-
-  Wire.write(data);
-}
-
-// Receive commands from Arduino 1
-void receiveCommand(int count) {
-
-  while (Wire.available()) {
-
-    receivedCommand = Wire.read();
-    commandUpdated = true;
-
-    if (receivedCommand & 0x02) {
-      pedestrianRequested = false;
-    }
-  }
+  digitalWrite(carGreen,
+    currentState == CAR_GREEN_WAIT);
 }
 
 void setup() {
 
-  pinMode(irPin, INPUT_PULLUP);
+  pinMode(carRed, OUTPUT);
+  pinMode(carYellow, OUTPUT);
+  pinMode(carGreen, OUTPUT);
 
-  pinMode(trigPin, OUTPUT);
-  pinMode(echoPin, INPUT);
-
-  pinMode(pedRed, OUTPUT);
-  pinMode(pedGreen, OUTPUT);
-
-  digitalWrite(pedRed, HIGH);
-  digitalWrite(pedGreen, LOW);
-
+  Wire.begin();
   Serial.begin(9600);
 
-  // Initialize I2C
-  Wire.begin(slaveAddress);
-  Wire.onRequest(sendSensorData);
-  Wire.onReceive(receiveCommand);
+  updateLights();
 
-  // IR sensor interrupt
-  attachInterrupt(
-    digitalPinToInterrupt(irPin),
-    detectIR,
-    FALLING
-  );
-
-  // Check IR sensor at startup
-  if (digitalRead(irPin) == LOW) {
-    pedestrianRequested = true;
-  }
+  previousMillis = millis();
 }
 
 void loop() {
 
-  // Process received I2C commands
-  noInterrupts();
+  unsigned long now = millis();
 
-  bool updated = commandUpdated;
-  byte command = receivedCommand;
-  commandUpdated = false;
-
-  interrupts();
-
-  if (updated) {
-    crossingPermission = (command & 0x01);
-    lastCommand = millis();
+  // Communicate every 100 milliseconds
+  if (now - lastCommunication < 100) {
+    return;
   }
 
-  // Measure distance every 100 ms
-  if (millis() - lastMeasurement >= 100) {
+  lastCommunication = now;
 
-    lastMeasurement = millis();
+  // Receive sensor data from Arduino 2
+  byte received = Wire.requestFrom(
+    slaveAddress, (byte)1
+  );
 
-    distance = measureDistance();
+  bool communicationOK = (received == 1);
 
-    // UPDATED LOGIC
-    // No echo or distance above 50 cm = CLEAR
-    // Classroom demonstration only
+  if (communicationOK) {
 
-    crossingClear =
-      (distance == -1 || distance > safeDistance);
+    byte data = Wire.read();
 
-    // Display sensor information
-    Serial.print("IR Request: ");
-    Serial.print(pedestrianRequested);
+    pedestrianRequested = (data & 0x01);
+    crossingClear = (data & 0x02);
 
-    Serial.print(" | Distance: ");
+  } else {
 
-    if (distance == -1) {
-      Serial.print("No echo");
-    } else {
-      Serial.print(distance);
-      Serial.print(" cm");
-    }
+    pedestrianRequested = false;
+    crossingClear = false;
 
-    Serial.print(" | Crossing: ");
+    changeState(SAFETY_AFTER);
+  }
 
-    if (crossingClear) {
-      Serial.println("CLEAR");
-    } else {
-      Serial.println("BLOCKED");
+  unsigned long elapsed =
+    millis() - previousMillis;
+
+  if (communicationOK) {
+
+    switch (currentState) {
+
+      case CAR_GREEN_WAIT:
+
+        if (elapsed >= greenTime &&
+            pedestrianRequested) {
+
+          changeState(CAR_YELLOW_PHASE);
+        }
+
+        break;
+
+      case CAR_YELLOW_PHASE:
+
+        if (elapsed >= yellowTime) {
+
+          changeState(CAR_RED_PHASE);
+        }
+
+        break;
+
+      case CAR_RED_PHASE:
+
+        if (elapsed >= redTime) {
+
+          changeState(WAIT_CLEAR);
+        }
+
+        break;
+
+      case WAIT_CLEAR:
+
+        // Wait until no car is detected
+        if (!crossingClear) {
+
+          previousMillis = millis();
+
+        } else if (elapsed >= safetyTime) {
+
+          changeState(PEDESTRIAN_CROSSING);
+        }
+
+        break;
+
+      case PEDESTRIAN_CROSSING:
+
+        // Stop crossing if a car is detected
+        if (!crossingClear) {
+
+          changeState(WAIT_CLEAR);
+
+        } else if (elapsed >= crossingTime) {
+
+          changeState(SAFETY_AFTER);
+        }
+
+        break;
+
+      case SAFETY_AFTER:
+
+        if (elapsed >= safetyTime) {
+
+          changeState(CAR_GREEN_WAIT);
+        }
+
+        break;
     }
   }
 
-  // Check I2C communication
-  bool communicationOK =
-    millis() - lastCommand < 500;
-
-  // Pedestrian green requires permission
-  bool pedestrianGreen =
-    crossingPermission &&
+  // Check whether pedestrians may cross
+  bool allowCrossing =
+    communicationOK &&
     crossingClear &&
-    communicationOK;
+    currentState == PEDESTRIAN_CROSSING;
 
-  // Control pedestrian traffic lights
-  digitalWrite(pedGreen, pedestrianGreen);
-  digitalWrite(pedRed, !pedestrianGreen);
+  // Send command to Arduino 2
+  Wire.beginTransmission(slaveAddress);
+
+  Wire.write((byte)(allowCrossing ? 3 : 0));
+
+  byte error = Wire.endTransmission();
+
+  // Communication failure
+  if (error != 0) {
+
+    changeState(SAFETY_AFTER);
+  }
+
+  // Update traffic lights
+  updateLights();
 }
